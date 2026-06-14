@@ -139,7 +139,7 @@ Visit `http://localhost:8000` to access the dashboard.
 
 ## 🙏 Acknowledgments
 
-We express our deepest gratitude to our supervisor, **Dr. Muhammad Mateen Yaqoob**, for his invaluable guidance, constant support, and mentorship throughout the design and implementation of **SurveilX**.
+We express our deepest gratitude to our supervisor, **Dr. Muhammad Mateen Yaqoob**, and our co-supervisor, **Dr. Usama Imtiaz**, for their invaluable guidance, constant support, and mentorship throughout the design and implementation of **SurveilX**.
 
 ---
 
