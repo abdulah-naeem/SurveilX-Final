@@ -89,8 +89,8 @@ flowchart TD
 ### 2. Installation
 ```bash
 # Clone the repository
-git clone https://github.com/abdulah-naeem/SurveilX.git
-cd SurveilX
+git clone https://github.com/abdulah-naeem/SurveilX-Final-Evaluation.git
+cd SurveilX-Final-Evaluation
 
 # Create and activate virtual environment
 python -m venv venv
@@ -134,6 +134,12 @@ Visit `http://localhost:8000` to access the dashboard.
 - **Role-Based Access**: Separate Admin and Operator dashboards.
 - **Environment Isolation**: No hardcoded secrets; all credentials managed via `.env`.
 - **Auto-Retention**: Configurable background cleanup worker to manage data lifecycle.
+
+---
+
+## 🙏 Acknowledgments
+
+We express our deepest gratitude to our supervisor, **Dr. Muhammad Mateen Yaqoob**, for his invaluable guidance, constant support, and mentorship throughout the design and implementation of **SurveilX**.
 
 ---
 
