@@ -873,6 +873,17 @@ function createCameraCard(id, name) {
     img.loading = 'eager'; // Eager load video stream to avoid connection drops
     img.title = 'Click to focus/fullscreen';
 
+    // Auto-reconnect stream if connection is dropped
+    let streamReconnectTimer = null;
+    img.onerror = () => {
+        if (!streamReconnectTimer) {
+            streamReconnectTimer = setTimeout(() => {
+                streamReconnectTimer = null;
+                img.src = `/stream/${id}?t=${Date.now()}`;
+            }, 2500);
+        }
+    };
+
     img.addEventListener('click', () => {
         const sel = document.getElementById('camera-select');
         sel.value = String(id);

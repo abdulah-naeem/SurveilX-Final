@@ -31,7 +31,10 @@ class Settings:
     # Detection/pose models
     MODELS_DIR = BASE_DIR / "models"
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    VIOLENCE_CKPT_PATH = Path(os.getenv("VIOLENCE_CKPT_PATH", str(MODELS_DIR / "cnn_lstm_fusion.pth")))
+    _default_ckpt = MODELS_DIR / "cnn_lstm_fusion_best_new.pth"
+    if not _default_ckpt.exists():
+        _default_ckpt = MODELS_DIR / "cnn_lstm_fusion.pth"
+    VIOLENCE_CKPT_PATH = Path(os.getenv("VIOLENCE_CKPT_PATH", str(_default_ckpt)))
     
     # Storage Directories
     DATA_DIR = BASE_DIR / "data"

@@ -27,10 +27,25 @@ _client = None
 def get_client():
     global _client
     if _client is None:
-        _client = chromadb.HttpClient(
-            host=RAILWAY_URL,
-            headers={"Authorization": f"Bearer {CHROMA_TOKEN}"} if CHROMA_TOKEN else {}
-        )
+        # Check if remote ChromaDB is configured
+        if CHROMA_HOST and CHROMA_HOST.lower() not in ("local", "none", "false", ""):
+            try:
+                client = chromadb.HttpClient(
+                    host=RAILWAY_URL,
+                    headers={"Authorization": f"Bearer {CHROMA_TOKEN}"} if CHROMA_TOKEN else {}
+                )
+                client.heartbeat()
+                _client = client
+                logger.info(f"Connected to remote ChromaDB at {RAILWAY_URL}")
+            except Exception as e:
+                logger.warning(f"Remote Chroma at {RAILWAY_URL} unreachable ({e}). Falling back to local PersistentClient at data/chroma.")
+                local_dir = os.path.join("data", "chroma")
+                os.makedirs(local_dir, exist_ok=True)
+                _client = chromadb.PersistentClient(path=local_dir)
+        else:
+            local_dir = os.path.join("data", "chroma")
+            os.makedirs(local_dir, exist_ok=True)
+            _client = chromadb.PersistentClient(path=local_dir)
     return _client
 
 COLLECTION_NAME = "video_frames"

@@ -1,9 +1,11 @@
 # module1/src/video_capture/camera_manager.py
 import cv2
 import threading
+import time
 from yt_dlp import YoutubeDL
 import os
 import re
+from pathlib import Path
 
 class CameraManager:
     """Manages discovery and connection of YouTube-based camera streams."""
@@ -12,6 +14,7 @@ class CameraManager:
         self.camera_sources = dict(camera_sources)
         self.connections = {}
         self.locks = {str(cam_id): threading.Lock() for cam_id in self.camera_sources}
+        self._fail_cache = {}  # Cache failed URLs to prevent hammering yt-dlp
 
     def discover_cameras(self):
         """List all available cameras."""
@@ -19,103 +22,102 @@ class CameraManager:
 
     def _resolve_youtube_url(self, youtube_url):
         """Return a direct video stream URL for OpenCV."""
-        # Prefer a progressive MP4 (single file) over HLS to reduce read failures
+        now = time.time()
+        # Transient failure cooldown (5 seconds only)
+        if (now - self._fail_cache.get(youtube_url, 0)) < 5.0:
+            return ""
+
         cookie_path = None
         
-        # 1. Check for secure Hugging Face Space Secret injection (Hidden from public views)
+        # 1. Check for secure Hugging Face Space Secret injection
         env_cookies = os.getenv("YOUTUBE_COOKIES")
         if env_cookies and env_cookies.strip():
             try:
-                # Store locally in ephemeral container storage hidden from public git/files access
-                tmp_path = "/tmp/youtube_hidden_cookies.txt"
-                with open(tmp_path, "w") as f:
+                import tempfile
+                tmp_dir = Path(tempfile.gettempdir())
+                tmp_path = str(tmp_dir / "youtube_hidden_cookies.txt")
+                with open(tmp_path, "w", encoding="utf-8") as f:
                     f.write(env_cookies)
                 cookie_path = tmp_path
             except Exception:
                 pass
 
-        # 2. Fallback to physical repository paths if local/private
+        # 2. Physical repository cookie files
         if not cookie_path:
-            for p in ["cookies.txt", "config/cookies.txt"]:
+            for p in ["cookies.txt", "yt cookies.txt", "config/cookies.txt"]:
                 if os.path.exists(p):
                     cookie_path = p
                     break
 
-        ydl_opts = {
+        base_opts = {
             "quiet": True, 
             "noplaylist": True, 
             "no_warnings": True,
-            "format": "best/b/bestvideo+bestaudio/bv+ba",
             "ignoreerrors": True,
             "nocheckcertificate": True,
             "socket_timeout": 15,
-            "extractor_args": {"youtube": {"player_skip": ["web", "web_embedded"], "player_client": ["android", "ios"]}},
         }
-        if cookie_path:
-            ydl_opts["cookiefile"] = cookie_path
 
-        max_retries = 2
-        import time
-        for attempt in range(max_retries + 1):
-            try:
-                with YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(youtube_url, download=False)
-                    if not info:
-                        if attempt < max_retries:
-                            time.sleep(1.0)
-                            continue
-                        fallback_file = "uploads/beconhouse.mp4"
-                        if os.path.exists(fallback_file):
-                            return fallback_file
-                        return ""
-                    
-                    fmts = info.get("formats") or []
-                    best_mp4 = None
-                    best_hls = None
-                    
-                    for f in fmts:
-                        v = (f.get("vcodec") or "none").lower()
-                        a = (f.get("acodec") or "none").lower()
-                        ext = (f.get("ext") or "").lower()
-                        proto = (f.get("protocol") or "").lower()
-                        url = f.get("url") or ""
-                        
-                        if not url.startswith("http"):
+        # Try with cookies first (if present), then fallback to unauthenticated extraction
+        cookie_options = [cookie_path, None] if cookie_path else [None]
+
+        for c_file in cookie_options:
+            opts = dict(base_opts)
+            if c_file:
+                opts["cookiefile"] = c_file
+
+            for attempt in range(2):
+                try:
+                    with YoutubeDL(opts) as ydl:
+                        info = ydl.extract_info(youtube_url, download=False)
+                        if not info:
                             continue
                         
-                        w = f.get("width") or 0
-                        h = f.get("height") or 0
-                        tbr = f.get("tbr") or 0
+                        fmts = info.get("formats") or []
+                        best_direct_mp4 = None
+                        best_hls_mp4 = None
+                        best_any = None
                         
-                        # Target 1: Progressive MP4
-                        if ext == "mp4" and v != "none" and a != "none":
-                            if best_mp4 is None or (w, h, tbr) > (best_mp4.get("width") or 0, best_mp4.get("height") or 0, best_mp4.get("tbr") or 0):
-                                best_mp4 = f
-                        # Target 2: Live Stream HLS / m3u8
-                        elif "m3u8" in proto or ext == "mp4":
-                            if best_hls is None or (w, h, tbr) > (best_hls.get("width") or 0, best_hls.get("height") or 0, best_hls.get("tbr") or 0):
-                                best_hls = f
+                        for f in fmts:
+                            v = (f.get("vcodec") or "none").lower()
+                            ext = (f.get("ext") or "").lower()
+                            proto = (f.get("protocol") or "").lower()
+                            url = f.get("url") or ""
+                            
+                            if v == "none" or not url.startswith("http"):
+                                continue
+                            
+                            w = f.get("width") or 0
+                            h = f.get("height") or 0
+                            tbr = f.get("tbr") or 0
+                            metric = (h, w, tbr)
+                            
+                            # Priority 1: Direct HTTPS/HTTP MP4 (Instant open, reliable continuous read, no HLS buffer drops)
+                            if proto in ("https", "http") and ext in ("mp4", "m4v"):
+                                if best_direct_mp4 is None or metric > (best_direct_mp4.get("height") or 0, best_direct_mp4.get("width") or 0, best_direct_mp4.get("tbr") or 0):
+                                    best_direct_mp4 = f
+                            # Priority 2: HLS / m3u8 streams
+                            elif "m3u8" in proto or ext == "mp4":
+                                if best_hls_mp4 is None or metric > (best_hls_mp4.get("height") or 0, best_hls_mp4.get("width") or 0, best_hls_mp4.get("tbr") or 0):
+                                    best_hls_mp4 = f
+                            # Priority 3: Any other valid video stream
+                            else:
+                                if best_any is None or metric > (best_any.get("height") or 0, best_any.get("width") or 0, best_any.get("tbr") or 0):
+                                    best_any = f
 
-                    selected = best_mp4 or best_hls
-                    if selected and selected.get("url"):
-                        return selected["url"]
-                    
-                    res_url = info.get("url") or ""
-                    if not res_url:
-                        fallback_file = "uploads/beconhouse.mp4"
-                        if os.path.exists(fallback_file):
-                            return fallback_file
-                    return res_url
-            except Exception as e:
-                if attempt < max_retries and ("ssl" in str(e).lower() or "eof" in str(e).lower()):
-                    time.sleep(1.5)
+                        selected = best_direct_mp4 or best_hls_mp4 or best_any
+                        if selected and selected.get("url"):
+                            return selected["url"]
+                        
+                        if info.get("url"):
+                            return info["url"]
+                except Exception:
+                    time.sleep(0.3)
                     continue
-                print(f"[CameraManager] YouTube stream resolution failed for {youtube_url} (attempt {attempt+1}): {e}")
-                fallback_file = "uploads/beconhouse.mp4"
-                if os.path.exists(fallback_file):
-                    print(f"[CameraManager] Switching {youtube_url} to pristine local fallback video ({fallback_file}) to maintain 100% eval readiness!")
-                    return fallback_file
-                return ""
+
+        self._fail_cache[youtube_url] = time.time()
+        print(f"[CameraManager] YouTube stream resolution failed for {youtube_url}")
+        return ""
 
     def _is_youtube(self, url: str) -> bool:
         u = (url or '').lower()
@@ -172,8 +174,11 @@ class CameraManager:
 
         resolved = self._resolve_youtube_url(src) if self._is_youtube(src) else src
         
-        # Cache for 2 hours (7200 seconds)
-        self.resolved_urls_cache[camera_id] = (src, resolved, now + 7200.0)
+        # Cache non-empty valid stream URLs for 2 hours
+        if resolved:
+            self.resolved_urls_cache[camera_id] = (src, resolved, now + 7200.0)
+        else:
+            self.resolved_urls_cache.pop(camera_id, None)
         return resolved
 
     def get_video_capture_args(self, camera_id):

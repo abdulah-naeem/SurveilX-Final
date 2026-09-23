@@ -35,6 +35,7 @@ class VideoCapture:
         self._lock = threading.RLock()
 
     def _capture_loop(self, camera_id, _initial_unused):
+        camera_id = str(camera_id)
         with self._lock:
             if camera_id not in self.latest_frames:
                 self.latest_frames[camera_id] = None
@@ -57,12 +58,11 @@ class VideoCapture:
         while self.running.get(camera_id, False):
             try:
                 target, api_pref = self.camera_manager.get_video_capture_args(camera_id)
-            except Exception:
-                self.stop_capture(camera_id)
-                with self._lock:
-                    self.running[camera_id] = False
-                    self.capture_threads.pop(camera_id, None)
-                break
+            except Exception as e:
+                logger.warning(f"[VideoCapture] Error getting capture args for {camera_id}: {e}")
+                time.sleep(2.0)
+                continue
+
             cap = None
             try:
                 if api_pref is not None:
@@ -81,23 +81,25 @@ class VideoCapture:
                 cap = None
 
             if not cap or not cap.isOpened():
-                # Exponential backoff: 1s → 2s → 4s → … capped at 30s
-                wait = min(30.0, 2 ** min(fail_count, 4))
-                if fail_count % self._LOG_EVERY_N_FAILS == 0:
+                fail_count += 1
+                if fail_count >= 3:
+                    logger.error(
+                        f"[VideoCapture] Camera {camera_id} failed to connect after 3 attempts. Backing off for 10s before retrying..."
+                    )
+                    time.sleep(10.0)
+                    fail_count = 0
+                else:
+                    wait = min(4.0, 1.5 * fail_count)
                     logger.warning(
                         f"[VideoCapture] Cannot open stream for cam={camera_id} "
-                        f"(attempt {fail_count+1}), retry in {wait:.0f}s"
+                        f"(attempt {fail_count}/3), retrying in {wait:.1f}s..."
                     )
-                time.sleep(wait)
-                fail_count += 1
+                    time.sleep(wait)
+
                 try:
                     target = self.camera_manager.resolve_target(camera_id)
                 except Exception:
-                    self.stop_capture(camera_id)
-                    with self._lock:
-                        self.running[camera_id] = False
-                        self.capture_threads.pop(camera_id, None)
-                    break
+                    time.sleep(2.0)
                 continue
 
             # Successful open — reset open-failure counter
@@ -125,8 +127,19 @@ class VideoCapture:
                 if not self.running.get(camera_id, False):
                     break
                 
-                if not ret:
-                    logger.info(f"[VideoCapture] Video stream loop finished for cam={camera_id}, re-initializing loop by reopening")
+                if not ret or frame is None:
+                    if frames_in_loop == 0:
+                        read_fail_count += 1
+                        if read_fail_count >= 3:
+                            logger.warning(
+                                f"[VideoCapture] Camera {camera_id} read failed (attempt {read_fail_count}). Reopening stream..."
+                            )
+                            time.sleep(2.0)
+                            read_fail_count = 0
+                            break
+                    else:
+                        read_fail_count = 0
+                    logger.info(f"[VideoCapture] Video stream reached end for cam={camera_id}, looping by reopening")
                     break
 
                 # Successful read — reset read-failure counter
@@ -173,18 +186,15 @@ class VideoCapture:
             cap.release()
             if not self.running.get(camera_id, False):
                 break
-            # Brief pause so FFmpeg TLS teardown can complete before reopening (only for network streams)
+            # Brief pause before reopening
             if not is_local_file and not is_demo:
                 time.sleep(0.5)
 
             try:
                 target = self.camera_manager.resolve_target(camera_id)
             except Exception:
-                self.stop_capture(camera_id)
-                with self._lock:
-                    self.running[camera_id] = False
-                    self.capture_threads.pop(camera_id, None)
-                break
+                time.sleep(2.0)
+                continue
 
         with self._lock:
             self.running[camera_id] = False
@@ -194,6 +204,7 @@ class VideoCapture:
 
     def start_capture(self, camera_id):
         """Begin threaded video capture safely with thread synchronization."""
+        camera_id = str(camera_id)
         with self._lock:
             old_thread = self.capture_threads.get(camera_id)
             if old_thread and old_thread.is_alive():
@@ -203,17 +214,18 @@ class VideoCapture:
                 logger.info(f"[VideoCapture] Waiting for old capture thread of {camera_id} to exit...")
                 self._lock.release()
                 try:
-                    old_thread.join(timeout=5.0)
+                    old_thread.join(timeout=3.0)
                 except Exception as join_err:
                     logger.warning(f"[VideoCapture] Error joining old thread: {join_err}")
                 finally:
                     self._lock.acquire()
                 
                 if old_thread.is_alive():
-                    logger.warning(f"[VideoCapture] Old capture thread for {camera_id} is still alive. Refusing to spawn duplicate thread to prevent frame shuffling.")
+                    logger.warning(f"[VideoCapture] Old capture thread for {camera_id} is still alive. Reusing thread.")
+                    self.running[camera_id] = True
                     return
 
-            if str(camera_id) not in self.camera_manager.camera_sources:
+            if camera_id not in self.camera_manager.camera_sources:
                 return
             self.running[camera_id] = True
             if camera_id not in self.frame_buffers:
@@ -232,6 +244,7 @@ class VideoCapture:
 
     def stop_capture(self, camera_id):
         """Stop capture and disconnect camera safely with thread synchronization."""
+        camera_id = str(camera_id)
         with self._lock:
             if not self.running.get(camera_id, False):
                 return
@@ -247,6 +260,7 @@ class VideoCapture:
         otherwise returns (None, last_id, 0.0). If last_id is None, falls back to
         the traditional queue-based destructive fetch.
         """
+        camera_id = str(camera_id)
         if last_id is not None:
             with self._lock:
                 data = self.latest_frames.get(camera_id)

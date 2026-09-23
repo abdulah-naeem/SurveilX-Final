@@ -644,12 +644,22 @@ class DatabaseManager:
     def delete_camera(self, camera_id: int) -> bool:
         self.Session.remove()
         session = self.get_session()
+        str_id = str(camera_id)
         try:
             for attempt in range(5):
                 try:
-                    # Decouple foreign keys via raw SQL to guarantee no ORM or SQLite FK constraint violations
+                    # 1. Nullify video_metadata links pointing to streams from this camera
+                    session.execute(
+                        text("UPDATE video_metadata SET video_stream_id = NULL WHERE video_stream_id IN (SELECT id FROM video_streams WHERE camera_pk = :id OR camera_id = :str_id)"),
+                        {"id": camera_id, "str_id": str_id}
+                    )
+                    # 2. Nullify direct camera links in video_metadata
                     session.execute(text("UPDATE video_metadata SET camera_pk = NULL WHERE camera_pk = :id"), {"id": camera_id})
-                    session.execute(text("UPDATE video_streams SET camera_pk = NULL WHERE camera_pk = :id"), {"id": camera_id})
+                    
+                    # 3. Cleanly delete video_streams rows referencing this camera
+                    session.execute(text("DELETE FROM video_streams WHERE camera_pk = :id OR camera_id = :str_id"), {"id": camera_id, "str_id": str_id})
+                    
+                    # 4. Delete the camera row
                     res = session.execute(text("DELETE FROM cameras WHERE id = :id"), {"id": camera_id})
                     session.commit()
                     self._stats_invalidate()

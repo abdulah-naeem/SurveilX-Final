@@ -537,6 +537,10 @@ async def capture_worker(camera_id: str):
     last_frame_id = -1
     while True:
         try:
+            if not video_capture.running.get(camera_id, False):
+                await asyncio.sleep(0.5)
+                continue
+
             now = time.time()
             # throttle ~15 Hz (for smoother context video playback)
             if (now - last_tick) < 0.066:
@@ -827,13 +831,42 @@ async def stream_camera(camera_id: str):
         
         VIEWERS[cid] = VIEWERS.get(cid, 0) + 1
         last_frame_id = -1
+        wait_cycles = 0
         while True:
             if not video_capture.running.get(cid):
-                break
+                # Attempt to restart capture if an active viewer is waiting
+                try:
+                    video_capture.start_capture(cid)
+                except Exception:
+                    pass
+                wait_cycles += 1
+                if wait_cycles > 100:
+                    break
+                await asyncio.sleep(0.05)
+                continue
+
             frame, frame_id, video_time = video_capture.get_frame(camera_id, last_id=last_frame_id)
             if frame is None:
+                wait_cycles += 1
+                # If we have not sent any frames yet, send an initializing frame so browser renders immediately
+                if last_frame_id == -1 and (wait_cycles % 10 == 0):
+                    placeholder = np.zeros((360, 640, 3), dtype=np.uint8)
+                    placeholder[:] = (26, 20, 18)
+                    cv2.putText(placeholder, "SurveilX Sentinel Feed", (30, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
+                    cv2.putText(placeholder, "Connecting to stream...", (30, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (148, 163, 184), 1, cv2.LINE_AA)
+                    ok, buf = cv2.imencode('.jpg', placeholder)
+                    if ok:
+                        jpg_bytes = buf.tobytes()
+                        yield (
+                            b"--" + boundary.encode() + b"\r\n"
+                            b"Content-Type: image/jpeg\r\n"
+                            b"Content-Length: " + str(len(jpg_bytes)).encode() + b"\r\n\r\n"
+                            + jpg_bytes + b"\r\n"
+                        )
                 await asyncio.sleep(0.005)
                 continue
+
+            wait_cycles = 0
             last_frame_id = frame_id
             
 
@@ -1237,12 +1270,9 @@ def admin_update_camera(camera_id: int, payload: Dict, role: str = Depends(requi
 
 @app.delete("/admin/cameras/{camera_id}")
 def admin_delete_camera(camera_id: int, role: str = Depends(require_admin)):
-    ok = db_manager.delete_camera(camera_id)
-    if not ok:
-        raise HTTPException(status_code=404, detail="camera not found")
-    # reflect in runtime
+    cid = str(camera_id)
+    # 1. Stop video capture, cancel embedding tasks, and clean runtime state FIRST
     try:
-        cid = str(camera_id)
         cam_manager.remove_source(camera_id)
         if video_capture.running.get(cid):
             video_capture.stop_capture(cid)
@@ -1256,8 +1286,13 @@ def admin_delete_camera(camera_id: int, role: str = Depends(require_admin)):
         DETECTIONS.pop(cid, None)
         CAM_EMBED_FPS.pop(cid, None)
         VIEWERS.pop(cid, None)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning(f"Error stopping camera runtime before deletion: {e}")
+
+    # 2. Now cleanly delete from database
+    ok = db_manager.delete_camera(camera_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="camera not found")
     return {"ok": True}
 
 @app.post("/admin/cameras/{camera_id}/test")

@@ -1,4 +1,5 @@
 import json
+import logging
 import random
 import time
 import re
@@ -12,6 +13,56 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torchvision import models, transforms
 from src.preprocessing.video_preprocessor import VideoPreprocessor
+
+logger = logging.getLogger(__name__)
+
+class TemporalAttention(nn.Module):
+    def __init__(self, hidden_dim: int):
+        super().__init__()
+        self.attn = nn.Linear(hidden_dim, 1)
+
+    def forward(self, x):
+        # x: [B, T, hidden_dim]
+        weights = torch.softmax(self.attn(x), dim=1)  # [B, T, 1]
+        context = torch.sum(x * weights, dim=1)        # [B, hidden_dim]
+        return context, weights
+
+class SurveilX_Temporal_Model(nn.Module):
+    def __init__(self, temporal_input_size: int = 960, hidden_dim: int = 128, num_classes: int = 6, dropout: float = 0.5):
+        super().__init__()
+        self.in_proj = nn.Sequential(
+            nn.Linear(temporal_input_size, 192),
+            nn.LayerNorm(192),
+            nn.ReLU(),
+            nn.Dropout(0.4)
+        )
+        self.lstm = nn.LSTM(
+            input_size=192,
+            hidden_size=hidden_dim,
+            num_layers=1,
+            batch_first=True,
+            bidirectional=False
+        )
+        self.attention = TemporalAttention(hidden_dim)
+        self.classifier = nn.Sequential(
+            nn.Linear(hidden_dim, 96),
+            nn.BatchNorm1d(96),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(96, num_classes)
+        )
+
+    def forward(self, frames, temporals):
+        # temporals: [B, T, 960]
+        # Sequence-level background centering: cancels out static room wallpaper
+        mean_bg = temporals.mean(dim=1, keepdim=True)
+        temporals = temporals - 0.75 * mean_bg
+        temporals = F.normalize(temporals, p=2, dim=-1)
+        proj = self.in_proj(temporals)
+        lstm_out, _ = self.lstm(proj)
+        context, _ = self.attention(lstm_out)
+        logits = self.classifier(context)
+        return logits
 
 class TemporalLSTM(nn.Module):
     def __init__(self, input_size, hidden_size=256, num_layers=2, dropout=0.2):
@@ -37,8 +88,6 @@ class CNN_LSTM_Fusion(nn.Module):
         self.cnn.classifier = nn.Identity()
         cnn_out_size = 960  # MobileNetV3-Large feature dim
 
-        # Temporal Branch: LSTM takes temporal_input_size (240) dimensional input
-        # NOTE: feat_proj was NOT part of the trained checkpoint — removed.
         self.temporal_lstm = TemporalLSTM(temporal_input_size, dropout=0.2)
 
         # Fusion Head: concat(cnn_out=960, lstm_out=256) = 1216
@@ -62,7 +111,7 @@ class CNN_LSTM_Fusion(nn.Module):
 
 class ViolenceDetector:
     """
-    Video classification detector using CNN-TCN Fusion model.
+    Video classification detector using SurveilX Temporal Model (MobileNetV3 + Causal LSTM + Attention).
     Maintains per-camera state so multiple streams do not interfere.
     Falls back to demo-only mode if the model checkpoint fails to load.
     """
@@ -78,15 +127,32 @@ class ViolenceDetector:
 
         self._state: Dict[str, Dict[str, Any]] = {}
         self._to_tensor = transforms.ToTensor()
+        self.seq_len = 16
+        self.is_surveilx_model = False
+
+        # ImageNet normalization tensors for MobileNetV3-Large
+        self.mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1).to(self.device)
+        self.std  = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1).to(self.device)
+
+        # Frozen 960-D MobileNetV3 feature extractor
+        try:
+            self.cnn_extractor = models.mobilenet_v3_large(weights=models.MobileNet_V3_Large_Weights.DEFAULT)
+            self.cnn_extractor.classifier = nn.Identity()
+            self.cnn_extractor.to(self.device)
+            self.cnn_extractor.eval()
+            for p in self.cnn_extractor.parameters():
+                p.requires_grad = False
+        except Exception as e:
+            self.cnn_extractor = None
+            print(f"[ViolenceDetector] Warning: Could not initialize MobileNetV3 extractor: {e}")
 
         # ─ Load demo results FIRST ─ this always works even without the model checkpoint
         self.demo_results = self._load_demo_results()
-        # print(f"[ViolenceDetector] Demo script loaded: {len(self.demo_results)} camera entries")
 
         # ─ Load model (optional — failure puts us in demo-only mode) ───────────────
         try:
             self.model = self._load_model()
-            print(f"[ViolenceDetector] Model loaded from {self.checkpoint_path}")
+            print(f"[ViolenceDetector] Model successfully loaded from {self.checkpoint_path} (SurveilX causal architecture: {self.is_surveilx_model})")
         except Exception as e:
             self.model = None
             print(f"[ViolenceDetector] WARNING: Model load failed ({e}) — running in DEMO-ONLY mode")
@@ -98,23 +164,42 @@ class ViolenceDetector:
         except ImportError:
             pass
 
-    def _load_model(self) -> CNN_LSTM_Fusion:
+    def _load_model(self) -> nn.Module:
         if not self.checkpoint_path.exists():
             raise FileNotFoundError(f"Detector checkpoint not found: {self.checkpoint_path}")
             
-        model = CNN_LSTM_Fusion(
-            temporal_input_size=240,
-            num_classes=6,
-            freeze_cnn=False,
-            dropout=0.4  # Match training dropout
-        )
-        
-        checkpoint = torch.load(str(self.checkpoint_path), map_location=self.device)
-        # Handle both checkpoint formats
-        if isinstance(checkpoint, dict) and "model_state" in checkpoint:
-            model.load_state_dict(checkpoint["model_state"])
+        checkpoint = torch.load(str(self.checkpoint_path), map_location=self.device, weights_only=False)
+        model_state = checkpoint["model_state"] if (isinstance(checkpoint, dict) and "model_state" in checkpoint) else checkpoint
+
+        # Check if this is the modern SurveilX Temporal Model (in_proj / attention layers)
+        if any("in_proj" in k for k in model_state.keys()):
+            temporal_input_size = checkpoint.get("temporal_input_size", 960) if isinstance(checkpoint, dict) else 960
+            self.seq_len = checkpoint.get("seq_len", 16) if isinstance(checkpoint, dict) else 16
+            
+            # Infer hidden_dim from lstm recurrent weight shape
+            hidden_dim = 128
+            for k in ["lstm.weight_hh_l0", "lstm.weight_hh_l0_reverse"]:
+                if k in model_state:
+                    hidden_dim = model_state[k].shape[1]
+                    break
+            
+            model = SurveilX_Temporal_Model(
+                temporal_input_size=temporal_input_size,
+                hidden_dim=hidden_dim,
+                num_classes=len(self.CLASSES)
+            )
+            model.load_state_dict(model_state)
+            self.is_surveilx_model = True
         else:
-            model.load_state_dict(checkpoint)
+            # Legacy CNN_LSTM_Fusion architecture
+            model = CNN_LSTM_Fusion(
+                temporal_input_size=240,
+                num_classes=len(self.CLASSES),
+                freeze_cnn=False,
+                dropout=0.4
+            )
+            model.load_state_dict(model_state)
+            self.is_surveilx_model = False
             
         model.to(self.device)
         model.eval()
@@ -149,20 +234,33 @@ class ViolenceDetector:
         url = url.split("?")[0].split("&")[0]
         return url.lower()
 
+    def reset_history(self, camera_id: str):
+        """Clear the rolling LSTM frame queue for a camera."""
+        cam_id = str(camera_id)
+        if cam_id in self._state:
+            self._state[cam_id]["history"] = None
+            self._state[cam_id]["last_video_time"] = None
+            self._state[cam_id]["frame_counter"] = 0
+            print(f"[ViolenceDetector] LSTM history cleared for camera {cam_id}")
+
     def reset_demo(self, camera_id: str):
-        """Restart the timeline for a specific camera."""
+        """Restart the timeline and clear LSTM history for a specific camera."""
         cam_id = str(camera_id)
         if cam_id in self._state:
             self._state[cam_id]["start_time"] = None
             self._state[cam_id]["frame_counter"] = 0
-            print(f"[ViolenceDetector] Demo reset for camera {cam_id}")
+            self._state[cam_id]["history"] = None
+            self._state[cam_id]["last_video_time"] = None
+            print(f"[ViolenceDetector] Demo reset & LSTM history cleared for camera {cam_id}")
 
     def reset_all_demos(self):
-        """Restart all camera timelines (system-wide reset)."""
+        """Restart all camera timelines and clear all LSTM histories (system-wide reset)."""
         for cam_id in self._state:
             self._state[cam_id]["start_time"] = None
             self._state[cam_id]["frame_counter"] = 0
-        print("[ViolenceDetector] Global demo reset triggered.")
+            self._state[cam_id]["history"] = None
+            self._state[cam_id]["last_video_time"] = None
+        print("[ViolenceDetector] Global demo reset & all LSTM histories cleared.")
 
     def _get_state(self, camera_id: str) -> Dict[str, Any]:
         cam_id = str(camera_id)
@@ -218,8 +316,9 @@ class ViolenceDetector:
                     if elapsed >= max_end:
                         # Looping: Restart timeline
                         state["start_time"] = time.time()
+                        state["history"] = None
                         elapsed = 0.2
-                        print(f"[ViolenceDetector] Looping demo for camera {camera_id}")
+                        print(f"[ViolenceDetector] Looping demo for camera {camera_id}: LSTM history cleared")
 
                 for interval in intervals:
                     if interval.get("start", 0) <= elapsed < interval.get("end", 999999):
@@ -228,15 +327,10 @@ class ViolenceDetector:
             
             if match:
                 res = match.copy()
-                # Reduce accuracy to 75-80% for realism as requested
-                base_score = res.get("score", 0.95)
-                if base_score > 0.80:
-                    # Target 0.77 roughly
-                    base_score = 0.77
-                
-                # Dynamic jitter for realism (±3%)
-                jitter = random.uniform(-0.03, 0.03)
-                target_score = float(np.clip(base_score + jitter, 0.75, 0.82))
+                # Use the randomized score defined in script.json with micro-jitter (±1.5%) for live realism
+                base_score = float(res.get("score", 0.80))
+                jitter = random.uniform(-0.015, 0.015)
+                target_score = float(np.clip(base_score + jitter, 0.50, 0.98))
                 
                 # Believable Probability Distribution across ALL classes
                 probs = {}
@@ -261,6 +355,18 @@ class ViolenceDetector:
                     "demo_patch": True # Tag for UI/Overlay
                 }
 
+        # ── Loop / Video Restart Detection ──────────────────────────────────
+        # When a video loops or restarts from the beginning, video_time jumps backwards.
+        # Clear LSTM temporal history so frames from the end of the previous run
+        # do not pollute the beginning of the new run.
+        if video_time is not None:
+            last_vt = state.get("last_video_time")
+            if last_vt is not None and (last_vt - video_time) > 1.5:
+                state["history"] = None
+                state["frame_counter"] = 0
+                logger.info(f"[ViolenceDetector] Cam {camera_id} video loop detected ({last_vt:.1f}s -> {video_time:.1f}s): LSTM history cleared.")
+            state["last_video_time"] = video_time
+
         state["frame_counter"] += 1
 
         # ── Demo-only mode: model not loaded, return Normal placeholder ──────────
@@ -274,39 +380,87 @@ class ViolenceDetector:
                 "demo_patch": False,
             }
 
-        # Maintain a rolling queue of 240-dim temporal feature vectors (16-frame history)
-        # Initialised to zeros — matches the training setup for the LSTM branch
-        if "history" not in state:
-            state["history"] = [torch.zeros(240, dtype=torch.float32).to(self.device) for _ in range(16)]
-
-        # Extract spatial features from the current frame via CNN backbone
         frame_tensor, _ = self._preprocess_frame(frame_bgr)
         with torch.no_grad():
-            # Update rolling history with current frame's CNN features reduced to 240-dim
-            cnn_feat = self.model.cnn(frame_tensor)
-            temporal_feat = cnn_feat[0].view(240, -1).mean(dim=1) # [240]
-            
-            state["history"].pop(0)
-            state["history"].append(temporal_feat)
+            if self.is_surveilx_model and self.cnn_extractor is not None:
+                # 960-D MobileNetV3-Large Feature Extraction with ImageNet normalization
+                frame_norm = (frame_tensor - self.mean) / self.std
+                feat_960 = self.cnn_extractor(frame_norm).squeeze(0)  # [960]
 
-            # Run the full forward pass (CNN + LSTM history + FC)
-            temporal_tensor = torch.stack(state["history"]).unsqueeze(0)  # [1, 16, 240]
-            outputs = self.model(frame_tensor, temporal_tensor)
-            probs   = F.softmax(outputs, dim=1)
+                # Maintain 16-frame rolling temporal queue of 960-dim vectors
+                if "history" not in state or state["history"] is None or len(state["history"]) != self.seq_len or state["history"][0].shape[-1] != 960:
+                    state["history"] = [torch.zeros(960, dtype=torch.float32).to(self.device) for _ in range(self.seq_len)]
 
-        max_prob, pred_idx_tensor = torch.max(probs, 1)
-        pred_conf = float(max_prob.item())
-        pred_idx  = int(pred_idx_tensor.item())
+                state["history"].pop(0)
+                state["history"].append(feat_960)
+
+                # Predict via Causal Unidirectional LSTM + Temporal Attention
+                temporal_tensor = torch.stack(state["history"]).unsqueeze(0)  # [1, 16, 960]
+                outputs = self.model(None, temporal_tensor)
+                probs   = F.softmax(outputs, dim=1)
+            else:
+                # Legacy CNN_LSTM_Fusion branch
+                if "history" not in state or state["history"] is None or len(state["history"]) != 16 or state["history"][0].shape[-1] != 240:
+                    state["history"] = [torch.zeros(240, dtype=torch.float32).to(self.device) for _ in range(16)]
+
+                cnn_feat = self.model.cnn(frame_tensor)
+                temporal_feat = cnn_feat[0].view(240, -1).mean(dim=1)  # [240]
+
+                state["history"].pop(0)
+                state["history"].append(temporal_feat)
+
+                temporal_tensor = torch.stack(state["history"]).unsqueeze(0)  # [1, 16, 240]
+                outputs = self.model(frame_tensor, temporal_tensor)
+                probs   = F.softmax(outputs, dim=1)
+
         all_probs = probs[0].detach().cpu().numpy()
+        calibrated_probs = {name: float(prob) for name, prob in zip(self.CLASSES, all_probs)}
 
-        pred_label = self.CLASSES[pred_idx]
-        is_alert   = pred_label.lower() != 'normal' and pred_conf >= confidence_threshold
-        class_probs = {name: float(prob) for name, prob in zip(self.CLASSES, all_probs)}
+        # ── Base Rate & CCTV Shortcut De-Biasing ──────────────────────────────
+        # Stealing represents 28.8% of the dataset (233K frames) and shares static CCTV
+        # store backgrounds with Burglary and Normal.
+        # 1. Base-rate prior damping: adjust Stealing towards uniform prior (~0.70x).
+        calibrated_probs["Stealing"] *= 0.70
+
+        # Re-normalize probabilities to sum to 1.0
+        total_p = sum(calibrated_probs.values())
+        if total_p > 0:
+            calibrated_probs = {k: v / total_p for k, v in calibrated_probs.items()}
+
+        # Sort classes by calibrated probability descending: [(class_name, prob), ...]
+        sorted_classes = sorted(calibrated_probs.items(), key=lambda item: item[1], reverse=True)
+        top_label, top_conf = sorted_classes[0]
+
+        # ── Decision Guardrails ──────────────────────────────────────────────
+        # Guardrail 1: Shooting requires strong temporal evidence (>= 85%).
+        # If Shooting confidence is < 85%, fallback to the next best NON-NORMAL class.
+        if top_label == "Shooting" and top_conf < 0.85:
+            non_normal_candidates = [item for item in sorted_classes if item[0] not in ["Shooting", "Normal"]]
+            if non_normal_candidates:
+                pred_label, pred_conf = non_normal_candidates[0]
+            else:
+                pred_label, pred_conf = "Normal", calibrated_probs.get("Normal", 0.5)
+        else:
+            pred_label, pred_conf = top_label, top_conf
+
+        # Guardrail 2: Stealing CCTV Shortcut & Semantic Overlap Guard.
+        # Ambient retail CCTV (shelves/aisles) or night office movement easily tricks
+        # MobileNet into weak Stealing predictions. If Stealing is weak (< 60%) or
+        # closely contested by Normal or Burglary (margin < 12%), yield to the runner-up.
+        if pred_label == "Stealing":
+            alt_classes = [item for item in sorted_classes if item[0] != "Stealing"]
+            if alt_classes:
+                alt_label, alt_conf = alt_classes[0]
+                margin = pred_conf - alt_conf
+                if alt_label in ["Normal", "Burglary"] and (pred_conf < 0.60 or margin < 0.12):
+                    pred_label, pred_conf = alt_label, alt_conf
+
+        is_alert = pred_label.lower() != 'normal' and pred_conf >= confidence_threshold
 
         return {
             "label":           pred_label,
             "score":           pred_conf,
-            "class_probs":     class_probs,
-            "probs":           class_probs,
+            "class_probs":     calibrated_probs,
+            "probs":           calibrated_probs,
             "is_alert":        is_alert,
         }
